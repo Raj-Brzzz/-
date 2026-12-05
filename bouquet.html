@@ -22,8 +22,10 @@
 <script>
 
 const TAU = Math.PI * 2;
+const PHONE = matchMedia('(pointer: coarse)').matches || Math.min(screen.width, screen.height) < 700;
+const KEEP = PHONE ? 0.5 : 1;        // share of points drawn
 const cv = document.getElementById('gl');
-const gl = cv.getContext('webgl', { antialias: true, alpha: false, preserveDrawingBuffer: true });
+const gl = cv.getContext('webgl', { antialias: false, alpha: false, powerPreference: 'high-performance' });
 
 let _s = 20261110;
 function rand() { _s = (_s * 1664525 + 1013904223) >>> 0; return _s / 4294967296; }
@@ -458,7 +460,8 @@ buildScene();
 
 const VS = `
 attribute vec3 aPos, aCol, aVec; attribute vec2 aSF;
-uniform mat3 uR; uniform float uT, uF, uAsp, uPs, uAlpha, uBias, uHair, uDust;
+uniform mat3 uR; uniform float uT, uF, uAsp, uPs, uAlpha, uBias, uHair, uDust, uTapAge;
+uniform vec2 uTap;
 varying vec4 vC;
 vec3 flow(vec3 p, float t){
   return vec3(
@@ -480,6 +483,7 @@ void main(){
   } else {
     vec3 hv = aVec * uHair;
     p += tip * hv;
+    p += 0.011 * flow(p, uT * 2.0);                                         // little wobble
     col *= 1.0 + 0.9 * pow(max(0.0, sin(uT*1.6 + s*400.0)), 24.0);          // twinkle
     col += vec3(0.10, 0.05, 0.16) * max(0.0, sin(p.x*1.4 + p.y*1.8 - uT*0.9)); // slow shimmer wave
   }
@@ -487,6 +491,13 @@ void main(){
   float w = 6.0 - q.z;
   gl_Position = vec4(q.x*uF/uAsp, (q.y + 0.22)*uF, (-q.z*0.15 - uBias)*w, w);
   gl_PointSize = uPs * size * 6.0 / w;
+  // ripple spreading out from a tap
+  vec2 d = (gl_Position.xy / w - uTap) * vec2(uAsp, 1.0);
+  float len = length(d) + 0.0001, x = (len - uTapAge * 1.4) * 7.0;
+  float ring = exp(-x * x) * exp(-uTapAge * 1.8);
+  gl_Position.xy += d / len / vec2(uAsp, 1.0) * ring * 0.05 * w;
+  gl_PointSize *= 1.0 + ring * 1.2;
+  col += vec3(0.55, 0.35, 0.5) * ring;
   vC = vec4(col, a);
 }`;
 const FS = `precision mediump float; varying vec4 vC; uniform float uSoft;
@@ -518,15 +529,18 @@ function program(vs, fs) {
 }
 const prog = program(VS, FS), bg = program(BG_VS, BG_FS);
 const loc = {}; for (const n of ['aPos', 'aCol', 'aVec', 'aSF']) loc[n] = gl.getAttribLocation(prog, n);
-const U = {}; for (const n of ['uR', 'uT', 'uF', 'uAsp', 'uPs', 'uAlpha', 'uBias', 'uHair', 'uDust', 'uSoft']) U[n] = gl.getUniformLocation(prog, n);
+const U = {}; for (const n of ['uR', 'uT', 'uF', 'uAsp', 'uPs', 'uAlpha', 'uBias', 'uHair', 'uDust', 'uSoft', 'uTap', 'uTapAge']) U[n] = gl.getUniformLocation(prog, n);
 const bgLoc = gl.getAttribLocation(bg, 'aXY'), bgT = gl.getUniformLocation(bg, 'uT'), bgAsp = gl.getUniformLocation(bg, 'uAsp');
 const quad = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, quad);
 gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
 
 function buf(arr) { const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(arr), gl.STATIC_DRAW); return { b, n: arr.length / 11 }; }
-const B = { pts: buf(PTS), hair: buf(HAIR), conn: buf(CONN), dust: buf(DUST) };
+// phones draw fewer, slightly bigger points (evenly thinned)
+function thin(arr, stride) { if (KEEP === 1) return arr; const out = []; let acc = 0;
+  for (let i = 0; i < arr.length; i += stride) { acc += KEEP; if (acc >= 1) { acc -= 1; for (let k = 0; k < stride; k++) out.push(arr[i + k]); } } return out; }
+const B = { pts: buf(thin(PTS, 11)), hair: buf(thin(HAIR, 22)), conn: buf(thin(CONN, 22)), dust: buf(thin(DUST, 11)) };
 // every 9th point, used for the bloom halo
-const GLOW = []; for (let i = 0; i < PTS.length; i += 99) if (PTS[i + 1] > -1.25) for (let k = 0; k < 11; k++) GLOW.push(PTS[i + k]);
+const GLOW = []; for (let i = 0; i < PTS.length; i += (PHONE ? 297 : 99)) if (PTS[i + 1] > -1.25) for (let k = 0; k < 11; k++) GLOW.push(PTS[i + k]);
 B.glow = buf(GLOW);
 function bind(o) {
   gl.bindBuffer(gl.ARRAY_BUFFER, o.b); const S = 44;
@@ -538,21 +552,33 @@ function bind(o) {
 
 let W, H, DPR;
 function resize() {
-  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  DPR = Math.min(window.devicePixelRatio || 1, PHONE ? 1.5 : 2);
   W = innerWidth; H = innerHeight; cv.width = W * DPR; cv.height = H * DPR;
   gl.viewport(0, 0, cv.width, cv.height);
 }
 addEventListener('resize', resize); resize();
 
 const mouse = { x: 0, y: 0, tx: 0, ty: 0 };
-addEventListener('pointermove', e => { mouse.tx = e.clientX / W * 2 - 1; mouse.ty = e.clientY / H * 2 - 1; });
+const tap = { x: 0, y: 0, at: -1e9 };
+function aim(e) { mouse.tx = e.clientX / W * 2 - 1; mouse.ty = e.clientY / H * 2 - 1; }
+addEventListener('pointermove', aim);
+addEventListener('pointerdown', e => { aim(e); tap.x = mouse.tx; tap.y = -mouse.ty; tap.at = performance.now(); });
+const rest = e => { if (e.pointerType === 'touch') mouse.tx = mouse.ty = 0; };   // spring back after a swipe
+addEventListener('pointerup', rest); addEventListener('pointercancel', rest);
+// tilting the phone moves the bouquet (needs https; iPhone asks permission on first tap)
+const lean = { x: 0, y: 0 };
+function onTilt(e) { if (e.gamma == null) return; lean.x = clamp(e.gamma / 30, -1, 1); lean.y = clamp((e.beta - 45) / 30, -1, 1); }
+const DOE = window.DeviceOrientationEvent;
+if (DOE && DOE.requestPermission) addEventListener('click', () => DOE.requestPermission().then(r => { if (r === 'granted') addEventListener('deviceorientation', onTilt); }).catch(() => {}), { once: true });
+else addEventListener('deviceorientation', onTilt);
 let paused = false, t = 0, last = performance.now();
 addEventListener('keydown', e => { if (e.key === ' ') { paused = !paused; e.preventDefault(); } });
 
 function frameLoop(now) {
   const dt = Math.min(0.05, (now - last) / 1000); last = now; if (!paused) t += dt;
-  mouse.x += (mouse.tx - mouse.x) * 0.05; mouse.y += (mouse.ty - mouse.y) * 0.05;
-  const ay = mouse.x * 0.28, ax = mouse.y * 0.16;
+  const ease = 1 - Math.exp(-dt * 9);   // same feel at any frame rate
+  mouse.x += (clamp(mouse.tx + lean.x, -1, 1) - mouse.x) * ease; mouse.y += (clamp(mouse.ty + lean.y, -1, 1) - mouse.y) * ease;
+  const ay = mouse.x * 0.42 + Math.sin(t * 0.6) * 0.025, ax = mouse.y * 0.24;
   const cy = Math.cos(ay), sy = Math.sin(ay), cx = Math.cos(ax), sx = Math.sin(ax);
   const R = [cy, sx * sy, -cx * sy, 0, cx, sx, sy, -sx * cy, cx * cy];
   const asp = cv.width / cv.height;
@@ -573,9 +599,11 @@ function frameLoop(now) {
   gl.uniform1f(U.uT, t); gl.uniform1f(U.uAsp, asp);
   gl.uniform1f(U.uF, Math.min(6 / 2.0, 6 * asp / 1.8));
   const ps = Math.max(1.6, Math.min(cv.height, cv.width * 1.2) / 900 * 2.5);
-  gl.uniform1f(U.uPs, ps);
+  gl.uniform1f(U.uPs, PHONE ? ps * 1.3 : ps);
   gl.uniform1f(U.uHair, 1.0);
   gl.uniform1f(U.uDust, 0); gl.uniform1f(U.uSoft, 0);
+
+  gl.uniform2f(U.uTap, tap.x, tap.y); gl.uniform1f(U.uTapAge, Math.min(10, (now - tap.at) / 1000));
 
   // solid points
   gl.depthMask(true);
@@ -592,7 +620,7 @@ function frameLoop(now) {
 
   // soft bloom
   gl.uniform1f(U.uSoft, 1);
-  gl.uniform1f(U.uPs, ps * 9);
+  gl.uniform1f(U.uPs, ps * (PHONE ? 12 : 9));
   gl.uniform1f(U.uAlpha, 0.012 + 0.004 * Math.sin(t * 0.8)); gl.uniform1f(U.uBias, 0.03);
   bind(B.glow); gl.drawArrays(gl.POINTS, 0, B.glow.n);
 
